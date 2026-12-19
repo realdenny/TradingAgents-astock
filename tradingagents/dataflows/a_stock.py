@@ -260,8 +260,42 @@ _TDX_CANARY_SYMBOL = "600519"
 # 全部服务器都验不过之后，隔多久才允许再探一轮（秒）。没有这个负缓存，
 # 每一次取数都会把整张服务器表重探一遍（10 台 × TCP 超时），把"取不到数"
 # 放大成"每个请求卡几十秒"。
-_MOOTDX_RETRY_AFTER_S = 300.0
+#
+# 该结论还会**跨进程持久化**（见 `_mootdx_state_path`）：单进程内的变量挡不住
+# "每个新进程都要重探一遍整表"，而那正是每次分析的固定开场等待。
+# 已经确认自己网络封了 TCP 7709 的用户可以调大它，例如
+# `TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=3600`，把整表探测挪到一小时一次；
+# 设成 0 就是不记这个结论，每次都重探。
+_MOOTDX_RETRY_AFTER_DEFAULT_S = 300.0
+
+
+def _read_mootdx_retry_after_s() -> float:
+    """读环境变量；留空或写错时用默认值，别让一个加速开关把整个模块的导入弄崩。"""
+    raw = os.environ.get("TRADINGAGENTS_MOOTDX_RETRY_AFTER_S", "").strip()
+    if not raw:
+        return _MOOTDX_RETRY_AFTER_DEFAULT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value >= 0:
+        return value
+    logger.warning(
+        "TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=%r 不是有效的秒数，按默认 %.0f 秒处理",
+        raw, _MOOTDX_RETRY_AFTER_DEFAULT_S,
+    )
+    return _MOOTDX_RETRY_AFTER_DEFAULT_S
+
+
+_MOOTDX_RETRY_AFTER_S = _read_mootdx_retry_after_s()
 _mootdx_unavailable_until = 0.0
+
+# 命中上一个进程留下的"整表不可用"结论时，先试这么几台精选服务器再决定信不信它。
+_TDX_RECHECK_SERVERS = 3
+
+# 失败得比这快的服务器（秒）才值得再试一次：断线是立刻报错的；等到超时才失败的
+# 再试只会再等一遍超时。
+_TDX_FAST_FAIL_S = 2.0
 
 # ⚠️ 曾经加过「连续 N 台协议失败就停手」的提前退出，已移除：三台远端拒绝**证明不了**
 # 本地网络封了协议，而列表里靠后的服务器完全可能是好的。提前收手会让那台可用服务器
@@ -329,6 +363,61 @@ def _tdx_client_works(client) -> bool:
         return False
 
 
+def _mootdx_state_path() -> str:
+    """跨进程负缓存文件的位置（与 northbound_daily.csv 同目录）。"""
+    from .config import get_config
+
+    config = get_config()
+    cache_dir = config.get(
+        "data_cache_dir", os.path.expanduser("~/.tradingagents/cache")
+    )
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, "mootdx_unavailable.json")
+
+
+def _load_mootdx_unavailable_until() -> float:
+    """读取跨进程的 mootdx 负缓存；文件缺失、损坏或已过期一律当作"没有缓存"。
+
+    有效期同时受**当前**的 `_MOOTDX_RETRY_AFTER_S` 约束：把它调小（或设 0）之后，
+    按旧设置写下的长结论要立刻跟着失效，否则改了设置也没有用。
+    """
+    now = time.time()
+    try:
+        with open(_mootdx_state_path(), "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        checked_at = float(data["checked_at"])
+        until = min(float(data["unavailable_until"]), checked_at + _MOOTDX_RETRY_AFTER_S)
+    except FileNotFoundError:
+        return 0.0
+    except Exception as e:  # 坏文件不该拦住取数，按"没有缓存"处理
+        logger.debug("读取 mootdx 负缓存失败（按无缓存处理）：%s", e)
+        return 0.0
+    # checked_at 在将来说明系统时间被往回调过，这条记录的有效期已经算不准了
+    return until if checked_at <= now < until else 0.0
+
+
+def _save_mootdx_unavailable_until(until: float) -> None:
+    """"整张服务器表都验不过"的结论落盘，供后续进程复用。"""
+    try:
+        with open(_mootdx_state_path(), "w", encoding="utf-8") as f:
+            _json.dump({"unavailable_until": until, "checked_at": time.time()}, f)
+    except Exception as e:  # 落盘失败只影响加速，不能影响主流程
+        logger.debug("写入 mootdx 负缓存失败（忽略）：%s", e)
+
+
+def _clear_mootdx_unavailable_state() -> None:
+    """选出可用服务器后清掉落盘的负缓存。
+
+    否则一份尚未过期的旧结论会压住一个已经恢复的网络——那正是"缓存比探测更糟"的情形。
+    """
+    try:
+        os.remove(_mootdx_state_path())
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.debug("清除 mootdx 负缓存失败（忽略）：%s", e)
+
+
 def reset_mootdx_client() -> None:
     """丢弃缓存的 client，让下一次调用重新选服务器。
 
@@ -382,16 +471,104 @@ def _preserve_mootdx_bestip():
                 logger.debug("恢复 mootdx BESTIP 失败：%s", e)
 
 
+def _enable_tdx_auto_retry(client) -> None:
+    """探测通过、准备缓存复用之前，把 tdxpy 的断线重连重试打开。
+
+    探测用的 client 是 `auto_retry=False` 建的，而它会被整个进程一直复用。长连接闲置后
+    被服务器掐断很常见，tdxpy 的重试会重连再取一次；关着的话这次取数直接落空。
+    `_mootdx_call` 兜不住这种情况：`raise_exception=False` 时 tdxpy 失败返回 None、不抛异常，
+    走不到 `reset_mootdx_client`，之后每次都落在同一条断掉的连接上。
+
+    tdxpy 每次请求时才读 `auto_retry`，直接改属性即可，不用重建连接。
+    """
+    api = getattr(client, "client", None)
+    if api is not None:
+        api.auto_retry = True
+
+
+def _open_verified_tdx_client(server):
+    """建一条连接并真实取一次数，取得到才返回 client，否则返回 None。
+
+    server 为 None 时用 mootdx 配置文件里已有的服务器。
+
+    「TCP 通但通达信协议不通」有两种表现：factory 建连时握手就被拒，或者建出来了
+    但取不到数，两种在这里都算失败。
+    """
+    from mootdx.quotes import Quotes
+
+    label = "%s:%s" % server if server else "用户已有配置"
+    kwargs = {"server": server} if server else {}
+    try:
+        # auto_retry=False：mootdx 的 StdQuotes 默认 auto_retry=True，重试退避是
+        # 0.1/0.5/1/2s。对一台"端口通、但协议被 stub"的服务器，这 3.6s 只是在反复
+        # 确认同一个**确定性**失败——实测逐台验证因此从 ~0.1s 变成 ~4.2s，
+        # 14 台可达服务器就是 59s（整轮 63s），而分析每次冷启动都要付一遍。
+        # 只在探测阶段关掉；选中之后由 `_enable_tdx_auto_retry` 打开，正式取数仍要靠它。
+        candidate = Quotes.factory(market="std", auto_retry=False, **kwargs)
+    except Exception as e:
+        logger.debug("mootdx %s 握手失败（%s）", label, type(e).__name__)
+        return None
+    if _tdx_client_works(candidate):
+        logger.info("mootdx server selected: %s", label)
+        return candidate
+    logger.debug("mootdx %s 建连成功但取不到数", label)
+    return None
+
+
+def _first_working_tdx_client(servers):
+    """按顺序返回第一台真能取数的 client，都不行返回 None。
+
+    跑两轮，第二轮只补试第一轮里很快就失败的：探测时关了 tdxpy 的断线重连，一台好
+    服务器正巧在那一次请求上断线也会落选；它若是唯一可用的，就会误判成"整表不可用"
+    并落盘。每台多花约 0.1s，比每台都开着重试的 4.2s 便宜得多。
+    """
+    failed_fast = []
+    for servers_to_try, is_first_pass in ((servers, True), (failed_fast, False)):
+        for server in servers_to_try:
+            started = time.monotonic()
+            client = _open_verified_tdx_client(server)
+            if client is not None:
+                return client
+            if is_first_pass and time.monotonic() - started < _TDX_FAST_FAIL_S:
+                failed_fast.append(server)
+    return None
+
+
+def _select_tdx_client(servers):
+    """TCP 预筛后逐台验证，返回 (client 或 None, TCP 可连的台数)。"""
+    # 探测会覆写 mootdx 的持久化配置——包在这里，只有真选出可用服务器时才 keep()，
+    # 其余每条退出路径（含异常）都自动还原。
+    with _preserve_mootdx_bestip() as keep_bestip:
+        # TCP 预筛并发跑：38 台里多数是"连都连不上"，串行每台要等满超时（实测整轮
+        # 73.7s，首次调用像卡死）。预筛纯粹是等 IO，并发不改变选取语义——下面仍按
+        # 原顺序、逐台做真实取数验证，精选表依旧优先。
+        reachable = _reachable_tdx_servers(servers)
+        client = _first_working_tdx_client(reachable)
+        if client is not None:
+            keep_bestip()   # 这次的覆写正是我们想要的，别还原
+    return client, len(reachable)
+
+
+def _adopt_mootdx_client(client):
+    """把验证过的 client 设为本进程复用的单例。"""
+    global _mootdx_client
+    _clear_mootdx_unavailable_state()
+    _enable_tdx_auto_retry(client)
+    _mootdx_client = client
+    return client
+
+
 def _get_mootdx_client():
     """Lazy-init 健壮版 mootdx Quotes client（TCP 连接，可复用）。
 
-    选服务器的顺序：内置服务器表（TCP 预筛 + 真实取数验证）→ bestip 测速 →
+    选服务器的顺序：内置服务器表（TCP 预筛 + 真实取数验证）→
     裸 factory（老用户 config 里已有 IP）。每一级都必须真正取到数据才会被采用，
     避免把 client 钉死在一台"端口开着但协议不通"的服务器上（#90）。
     全部失败时抛 RuntimeError，并在 `_MOOTDX_RETRY_AFTER_S` 内直接快速失败，
-    不再逐台重探。
+    不再逐台重探——这个"整表都不可用"的结论同时**落盘**，所以后续新进程也不必
+    重付一遍探测开销（见 `_mootdx_state_path`）。
     """
-    global _mootdx_client, _mootdx_unavailable_until
+    global _mootdx_unavailable_until
     if _mootdx_client is not None:
         return _mootdx_client
 
@@ -404,52 +581,38 @@ def _get_mootdx_client():
             "或改用 6 位股票代码直接查询。" % (_mootdx_unavailable_until - now)
         )
 
-    from mootdx.quotes import Quotes
+    # 跨进程负缓存。没有它，每个新进程的**首次**取数都要把整张服务器表重探一遍
+    # （实测 38 台候选 / 14 台可达 / 59s 用于逐台真实取数），而那正是每次分析的
+    # 固定开场等待——单进程变量只能让同一进程里的后续调用省下这笔钱。
+    # 但换个网络再启动是很平常的事，旧结论这时是错的，所以先拿几台精选的试一下：
+    # 仍不通才采信它，能取到数就直接用。
+    persisted_until = _load_mootdx_unavailable_until()
+    if now < persisted_until:
+        client, _ = _select_tdx_client(_TDX_SERVERS[:_TDX_RECHECK_SERVERS])
+        if client is not None:
+            return _adopt_mootdx_client(client)
+        _mootdx_unavailable_until = persisted_until
+        raise RuntimeError(
+            "mootdx 通达信服务器暂不可用（%.0f 秒内不再重试；结论来自上一个进程，"
+            "刚抽查 %d 台仍不通，已跳过整表探测）。请检查网络环境（代理/防火墙/"
+            "公司网络常拦 TCP 7709），或改用 6 位股票代码直接查询。想立刻整表重探，"
+            "设 TRADINGAGENTS_MOOTDX_RETRY_AFTER_S=0 再运行。"
+            % (persisted_until - now, _TDX_RECHECK_SERVERS)
+        )
 
-    tcp_ok_but_dead = 0
-    # 探测会覆写 mootdx 的持久化配置——包在这里，只有真选出可用服务器时才 keep()，
-    # 其余每条退出路径（含异常）都自动还原。
-    with _preserve_mootdx_bestip() as keep_bestip:
-        # TCP 预筛并发跑：38 台里多数是"连都连不上"，串行每台要等满超时（实测整轮
-        # 73.7s，首次调用像卡死）。预筛纯粹是等 IO，并发不改变选取语义——下面仍按
-        # 原顺序、逐台做真实取数验证，精选表依旧优先。
-        reachable = _reachable_tdx_servers(_candidate_tdx_servers())
-
-        for ip, port in reachable:
-            # 「TCP 通但通达信协议不通」有两种表现：factory 建连时握手就被拒，
-            # 或者建出来了但取不到数。**两种都要算**——只统计后者的话，计数永远是 0
-            # （实测这批服务器全是在 factory 里抛 ConnectionReset），下面的快速失败
-            # 判断就失效了。
-            try:
-                candidate = Quotes.factory(market="std", server=(ip, port))
-            except Exception as e:
-                tcp_ok_but_dead += 1
-                logger.debug("mootdx %s:%s 握手失败（%s），换下一台", ip, port, type(e).__name__)
-            else:
-                if _tdx_client_works(candidate):
-                    logger.info("mootdx server selected: %s:%s", ip, port)
-                    keep_bestip()   # 这次的覆写正是我们想要的，别还原
-                    _mootdx_client = candidate
-                    return _mootdx_client
-                tcp_ok_but_dead += 1
-                logger.debug("mootdx %s:%s 建连成功但取不到数，换下一台", ip, port)
-
-    # 走到这里说明逐台探测都没成——上面的 with 已经把 BESTIP 还原成用户原本的配置，
-    # 下面的裸 factory 读的正是它，这个兜底才有意义。
-    # ⚠️ 刻意**不用** `bestip=True`：它会把整张主机表做一遍测速，实测要几分钟。
-    # `_candidate_tdx_servers()` 已经把 mootdx 自带的完整主机表逐台验证过了，
-    # 覆盖面不比 bestip 差，而且每台都是"真取到数才算通过"。
-    try:
-        candidate = Quotes.factory(market="std")
-    except Exception as e:
-        logger.debug("mootdx 裸 factory 失败 — %s", e)
-    else:
-        if _tdx_client_works(candidate):
-            logger.info("mootdx client from 裸 factory（用户已有配置）")
-            _mootdx_client = candidate
-            return _mootdx_client
+    client, tcp_ok_but_dead = _select_tdx_client(_candidate_tdx_servers())
+    if client is None:
+        # 走到这里说明逐台探测都没成——BESTIP 已经还原成用户原本的配置，
+        # 裸 factory 读的正是它，这个兜底才有意义。
+        # ⚠️ 刻意**不用** `bestip=True`：它会把整张主机表做一遍测速，实测要几分钟。
+        # `_candidate_tdx_servers()` 已经把 mootdx 自带的完整主机表逐台验证过了，
+        # 覆盖面不比 bestip 差，而且每台都是"真取到数才算通过"。
+        client = _first_working_tdx_client([None])
+    if client is not None:
+        return _adopt_mootdx_client(client)
 
     _mootdx_unavailable_until = time.time() + _MOOTDX_RETRY_AFTER_S
+    _save_mootdx_unavailable_until(_mootdx_unavailable_until)
     if tcp_ok_but_dead:
         # 说清楚是"协议被拒"而不是"连不上"——这两者的排查方向完全不同。
         cause = (
@@ -461,8 +624,12 @@ def _get_mootdx_client():
         cause = "内置服务器表里没有一台的 TCP 7709 能连上，请检查网络连通性。"
     raise RuntimeError(
         "mootdx 通达信服务器不可用：%s"
-        "可改用 6 位股票代码直接查询。%.0f 秒内将直接快速失败、不再逐台重探。"
-        % (cause, _MOOTDX_RETRY_AFTER_S)
+        "可改用 6 位股票代码直接查询。%s"
+        % (
+            cause,
+            "%.0f 秒内将直接快速失败、不再逐台重探。" % _MOOTDX_RETRY_AFTER_S
+            if _MOOTDX_RETRY_AFTER_S else "",
+        )
     )
 
 
@@ -575,8 +742,13 @@ def _eastmoney_datacenter(
     page_size: int = 50,
     sort_columns: str = "",
     sort_types: str = "-1",
+    strict: bool = False,
 ) -> list[dict]:
-    """东财数据中心统一查询 — 龙虎榜/解禁 共用."""
+    """东财数据中心统一查询 — 龙虎榜/解禁/高管与股东增减持 共用.
+
+    默认出错和没数据都返回 ``[]``。``strict=True`` 时把两者分开：确实没数据
+    （code 9201）仍是 ``[]``，接口报错则抛异常 —— 东财报错时 HTTP 也是 200。
+    """
     params = {
         "reportName": report_name,
         "columns": columns,
@@ -589,9 +761,13 @@ def _eastmoney_datacenter(
         "client": "WEB",
     }
     r = _em_get(_DATACENTER_URL, params=params, timeout=15)
+    if strict:
+        r.raise_for_status()
     d = r.json()
     if d.get("result") and d["result"].get("data"):
         return d["result"]["data"]
+    if strict and not d.get("success") and d.get("code") != 9201:
+        raise RuntimeError(f"东财 {report_name} 返回错误：{d.get('code')} {d.get('message')}")
     return []
 
 
@@ -2049,48 +2225,340 @@ def get_global_news(
 
 # ---- 9. get_insider_transactions ----
 
+_SHAREHOLDER_RESEARCH_URL = (
+    "https://emweb.securities.eastmoney.com/PC_HSF10/ShareholderResearch/PageAjax"
+)
+
+
+def _fmt_shares(value) -> str:
+    """股数格式化（输入单位为「股」）：亿股 / 万股。"""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "N/A"
+    if abs(n) >= 1e8:
+        return f"{n / 1e8:.2f}亿股"
+    if abs(n) >= 1e4:
+        return f"{n / 1e4:.2f}万股"
+    return f"{n:.0f}股"
+
+
+def _fmt_pct(value, signed: bool = False) -> str:
+    try:
+        return f"{float(value):{'+' if signed else ''}.2f}%"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _fmt_hold_change(change, ratio=None, unit: str = "股") -> str:
+    """持股变动：增持/减持 + 数量 + 比例。
+
+    东财的「高管增减持」以股为单位，「股东增减持」以万股为单位，两者不能共用
+    一套换算，所以单位由调用方显式传入。
+
+    十大股东的变动列除了数字还会给「不变」「新进」这样的文字，原样保留。
+    """
+    if change in (None, ""):
+        return "N/A"
+    try:
+        n = float(change)
+    except (TypeError, ValueError):
+        return str(change)
+    if n == 0:
+        return "未变"
+    qty = _fmt_shares(abs(n)) if unit == "股" else f"{abs(n):.2f}{unit}"
+    pct = f"（{_fmt_pct(ratio, signed=True)}）" if ratio not in (None, "") else ""
+    return f"{'增持' if n > 0 else '减持'} {qty}{pct}"
+
+
+def _fmt_day(value) -> str:
+    """'2026-06-30 00:00:00' -> '2026-06-30'。"""
+    return str(value)[:10] if value else "N/A"
+
+
+def _merge_shared_holder_rows(rows: list[dict]) -> list[list[dict]]:
+    """把同一笔变动的多行并成一组，每组是一笔。
+
+    持股平台、亲属的一笔变动，东财会给每位关联高管各记一行，除高管姓名外完全相同；
+    逐行列出会被当成好几笔。同一位高管名下两行相同的，是两笔，不并。
+    """
+    groups: list[list[dict]] = []
+    by_key: dict[tuple, list[list[dict]]] = {}
+    for row in rows:
+        key = tuple(row.get(k) for k in (
+            "CHANGE_DATE", "HOLDER_NAME", "CHANGE_NUM", "AVERAGE_PRICE",
+            "CHANGE_AFTER_HOLDNUM", "SOURCES", "CHANGE_REASON",
+        ))
+        name = row.get("EXECUTIVE_NAME")
+        same = by_key.setdefault(key, [])
+        for group in same:
+            if row.get("HOLDER_NAME") and all(r.get("EXECUTIVE_NAME") != name for r in group):
+                group.append(row)
+                break
+        else:
+            same.append([row])
+            groups.append(same[-1])
+    return groups
+
+
+def _fmt_related_executive(row: dict) -> str:
+    """变动人对应哪位高管、是什么关系；高管自己的变动写「本人」。"""
+    name, holder = row.get("EXECUTIVE_NAME"), row.get("HOLDER_NAME")
+    relation = row.get("PERSON_DSE_RELATION")
+    if relation == "本人" or (not relation and name == holder):
+        return "本人"
+    return f"{name or 'N/A'}（{relation or '关系未提供'}）"
+
+
+def _truncated_note(total: int, shown: int) -> list[str]:
+    return [f"注：取到 {total} 条，只列最近 {shown} 条。"] if total > shown else []
+
+
+def _em_shareholder_research(code: str, max_changes: int = 10) -> str:
+    """东财 HTTP 版股东研究 —— mootdx F10 的兜底（不依赖通达信 TCP）。
+
+    覆盖：实际控制人 / 股东户数变化 / 十大股东 / 十大流通股东 / 高管增减持 /
+    股东增减持。所有请求都走 `_em_get()`，与其它东财接口共享节流与 Keep-Alive。
+
+    三个请求各管各的：一个失败不丢掉另外两个，失败的那部分写明「数据缺失」，
+    不能让它看起来像「没有变动」。一点内容都没取到又有失败时抛异常。
+    """
+    market = _get_prefix(code).upper()  # SH / SZ / BJ
+    lines: list[str] = []
+    failures: list[str] = []
+    missing: list[str] = []
+
+    def fetch(section: str, request):
+        try:
+            return request()
+        except Exception as e:
+            logger.warning("eastmoney %s failed for %s: %s", section, code, e)
+            failures.append(f"{section}：{e}")
+            missing.extend([
+                f"## {section}",
+                f"[数据缺失: {section}，东财接口请求失败（{type(e).__name__}），不代表没有相关记录]",
+                "",
+            ])
+            return None
+
+    def request_f10() -> dict:
+        r = _em_get(
+            _SHAREHOLDER_RESEARCH_URL,
+            params={"code": f"{market}{code}"},
+            headers={"Referer": "https://emweb.securities.eastmoney.com/"},
+            timeout=15,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        if payload.get("status") == -1:  # 报错时 HTTP 也是 200
+            raise RuntimeError(f"东财 F10 返回错误：{payload.get('message')}")
+        return payload
+
+    d = fetch("实际控制人、股东户数、十大股东、十大流通股东", request_f10) or {}
+
+    sjkzr = d.get("sjkzr") or []
+    if sjkzr:
+        lines += ["## 实际控制人", f"- {sjkzr[0].get('HOLDER_NAME') or '东财未提供'}", ""]
+
+    gdrs = d.get("gdrs") or []
+    if gdrs:
+        lines += [
+            "## 股东户数变化",
+            "报告期 | 股东户数 | 户数环比 | 户均持股 | 筹码集中度",
+        ]
+        for row in gdrs:
+            lines.append(
+                f"{_fmt_day(row.get('END_DATE'))} | "
+                f"{row.get('HOLDER_TOTAL_NUM', 'N/A')} | "
+                f"{_fmt_pct(row.get('TOTAL_NUM_RATIO'), signed=True)} | "
+                f"{_fmt_shares(row.get('AVG_FREE_SHARES'))} | "
+                f"{row.get('HOLD_FOCUS', 'N/A')}"
+            )
+        lines.append("")
+
+    for key, title in (
+        ("sdgd", "十大股东（最新一期）"),
+        ("sdltgd", "十大流通股东（最新一期）"),
+    ):
+        rows = d.get(key) or []
+        if not rows:
+            continue
+        lines += [
+            f"## {title} — {_fmt_day(rows[0].get('END_DATE'))}",
+            "排名 | 股东名称 | 持股 | 占比 | 较上期变动",
+        ]
+        for row in rows[:10]:
+            ratio = row.get("HOLD_NUM_RATIO")
+            if ratio in (None, ""):
+                ratio = row.get("FREE_HOLDNUM_RATIO")
+            lines.append(
+                f"{row.get('HOLDER_RANK', '')} | {row.get('HOLDER_NAME', '')} | "
+                f"{_fmt_shares(row.get('HOLD_NUM'))} | {_fmt_pct(ratio)} | "
+                f"{_fmt_hold_change(row.get('HOLD_NUM_CHANGE'), row.get('CHANGE_RATIO'))}"
+            )
+        lines.append("")
+
+    # 高管增减持：CHANGE_NUM 单位为「股」；CHANGE_RATIO 不是占总股本，东财各期算法
+    # 也不一致（有的除以变动前持股，有的不是），只标「东财披露口径」。
+    # 同一个接口里混着两种行，要分开列：
+    # - 「中(年)报」：报告期内的净变动合计（含股权激励、分红送转），日期是报告期末；
+    # - 其余来源（交易所网站 / 临时公告 / 招股及上市等）：日期是变动日。
+    # 混在一张表里，同一笔减持会出现两次，合计行还会被当成报告期末那天的交易。
+    # 多取一些再分，免得年报行把其余记录挤掉。
+    exec_changes = fetch("高管增减持", lambda: _eastmoney_datacenter(
+        "RPT_EXECUTIVE_HOLD_CHANGE",
+        filter_str=f'(SECURITY_CODE="{code}")',
+        page_size=200,
+        sort_columns="CHANGE_DATE",
+        sort_types="-1",
+        strict=True,
+    )) or []
+    for periodic, title, day_label, note in (
+        (
+            False, "高管增减持（按变动日）", "变动日",
+            "注：来源为公告的可能是一段时间的累计数，也可能与交易所网站的记录"
+            "指同一笔，不要直接相加。",
+        ),
+        (
+            True, "高管持股变动（定期报告期内合计）", "报告期末",
+            "注：每行是该报告期内的净变动合计，不是报告期末当天的交易；"
+            "与上一张表、同年的中报和年报之间互有重叠，不要相加。",
+        ),
+    ):
+        groups = _merge_shared_holder_rows([
+            row for row in exec_changes
+            if (row.get("SOURCES") == "中(年)报") is periodic
+        ])
+        if not groups:
+            continue
+        lines += [f"## {title}", note, *_truncated_note(len(groups), max_changes)]
+        lines.append(
+            f"{day_label} | 变动人 | 对应高管（变动人与其关系） | 高管职务 | 变动 | "
+            "变动比例（东财披露口径，非占总股本） | 均价(元) | 原因 | 来源"
+        )
+        for group in groups[:max_changes]:
+            row = group[0]
+            price = row.get("AVERAGE_PRICE")
+            # 亲属、员工持股计划、持股平台的变动也登记在高管名下，变动人单列一栏，
+            # 别算到高管本人头上
+            related = [_fmt_related_executive(r) for r in group]
+            holder = row.get("HOLDER_NAME") or (
+                row.get("EXECUTIVE_NAME") if related == ["本人"] else None
+            )
+            lines.append(
+                f"{_fmt_day(row.get('CHANGE_DATE'))} | {holder or 'N/A'} | "
+                f"{'；'.join(related)} | "
+                f"{'；'.join(r.get('POSITION') or 'N/A' for r in group)} | "
+                f"{_fmt_hold_change(row.get('CHANGE_NUM'))} | "
+                f"{_fmt_pct(row.get('CHANGE_RATIO'), signed=True)} | "
+                f"{price if price not in (None, '') else 'N/A'} | "
+                f"{row.get('CHANGE_REASON') or 'N/A'} | "
+                f"{row.get('SOURCES') or 'N/A'}"
+            )
+        lines.append("")
+
+    # 股东增减持：CHANGE_NUM 单位是「万股」且恒为正，方向由 DIRECTION 给出；
+    # CHANGE_RATE 的符号与方向不自洽（实测增持也可能为负），故不予展示。
+    holder_changes = fetch("股东增减持", lambda: _eastmoney_datacenter(
+        "RPT_SHARE_HOLDER_INCREASE",
+        filter_str=f'(SECURITY_CODE="{code}")',
+        page_size=200,
+        sort_columns="NOTICE_DATE",
+        sort_types="-1",
+        strict=True,
+    )) or []
+    if holder_changes:
+        # 公告日可能比实际变动晚很久（实测有隔两年才公告的），两个日期都要列
+        lines += [
+            "## 股东增减持",
+            *_truncated_note(len(holder_changes), max_changes),
+            "公告日 | 变动期间 | 股东 | 变动 | 变动后持股 | 变动后占比 | 交易均价(元)",
+        ]
+        for row in holder_changes[:max_changes]:
+            num = row.get("CHANGE_NUM")
+            qty = f"{float(num):.2f}万股" if num not in (None, "") else "N/A"
+            after = row.get("AFTER_HOLDER_NUM")
+            after_txt = f"{float(after):.2f}万股" if after not in (None, "") else "N/A"
+            price = row.get("TRADE_AVERAGE_PRICE")
+            lines.append(
+                f"{_fmt_day(row.get('NOTICE_DATE'))} | "
+                f"{_fmt_day(row.get('START_DATE'))} 至 {_fmt_day(row.get('END_DATE'))} | "
+                f"{row.get('HOLDER_NAME', '')} | "
+                f"{row.get('DIRECTION') or ''} {qty} | {after_txt} | "
+                f"{_fmt_pct(row.get('HOLD_RATIO'))} | "
+                f"{price if price not in (None, '') else 'N/A'}"
+            )
+        lines.append("")
+
+    if not lines:
+        if failures:
+            raise RuntimeError("；".join(failures))
+        return f"No insider/shareholder data found for A-stock '{code}'"
+
+    lines += missing
+    header = f"# Shareholder Research for {code} (A-stock)\n"
+    header += "# Note: A-stock equivalent of insider transactions\n"
+    header += (
+        "# Data source: 东方财富 F10 HTTP"
+        "（mootdx/通达信不可用时的兜底，不含历史全文）\n"
+    )
+    header += (
+        f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+    )
+    return header + "\n".join(lines)
+
 
 def get_insider_transactions(
     ticker: Annotated[str, "A-stock code"],
 ) -> str:
-    """Get shareholder/insider activity via mootdx F10.
+    """Get shareholder/insider activity (F10), with an HTTP fallback.
 
-    Note: A-stock insider transaction data differs from US markets.
-    Uses mootdx F10 shareholder research as the closest equivalent.
+    Note: A-stock insider transaction data differs from US markets. The closest
+    equivalent is F10 shareholder research（十大股东/流通股东、股东户数、高管与
+    大股东增减持）。mootdx F10 优先（含历史全文）；通达信 TCP 不可用时由
+    `_em_shareholder_research` 用东财 HTTP 重建同一组信息。
     """
     code = _normalize_ticker(ticker)
 
     try:
         text = _mootdx_call("F10", symbol=code, name="股东研究")
 
-        if not text or not text.strip():
-            return f"No insider/shareholder data found for A-stock '{code}'"
+        if text and text.strip():
+            header = f"# Shareholder Research for {code} (A-stock)\n"
+            header += "# Note: A-stock equivalent of insider transactions\n"
+            header += "# Data source: mootdx F10\n"
+            header += (
+                f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            )
 
-        header = f"# Shareholder Research for {code} (A-stock)\n"
-        header += "# Note: A-stock equivalent of insider transactions\n"
-        header += "# Data source: mootdx F10\n"
-        header += (
-            f"# Data retrieved on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            import re
+
+            sec4_hits = list(re.finditer(r"\r?\n【4\.股东变化】\r?\n", text))
+            if sec4_hits:
+                sec4_pos = sec4_hits[-1].start()
+                before_sec4 = text[:sec4_pos]
+                sec4_text = text[sec4_pos:]
+                cut_at = 2000
+                if len(sec4_text) > cut_at:
+                    sec4_text = (
+                        sec4_text[:cut_at]
+                        + "\n\n(... older shareholder history omitted, "
+                        f"{len(text) - sec4_pos - cut_at} chars truncated ...)"
+                    )
+                text = before_sec4 + sec4_text
+
+            return header + text
+
+    except Exception as e:
+        logger.warning(
+            "mootdx F10 failed for %s: %s, trying eastmoney HTTP fallback", code, e
         )
 
-        import re
-
-        sec4_hits = list(re.finditer(r"\r?\n【4\.股东变化】\r?\n", text))
-        if sec4_hits:
-            sec4_pos = sec4_hits[-1].start()
-            before_sec4 = text[:sec4_pos]
-            sec4_text = text[sec4_pos:]
-            cut_at = 2000
-            if len(sec4_text) > cut_at:
-                sec4_text = (
-                    sec4_text[:cut_at]
-                    + "\n\n(... older shareholder history omitted, "
-                    f"{len(text) - sec4_pos - cut_at} chars truncated ...)"
-                )
-            text = before_sec4 + sec4_text
-
-        return header + text
-
+    # mootdx 不可用（或返回空）时走东财 HTTP。此前这里直接返回 "No ... data found"，
+    # 而 K 线/指标早已有新浪兜底 —— F10 曾是唯一没有备用源的核心数据，导致
+    # 「解禁监控师」在通达信被 stub 的环境下必然缺失「内部人交易」这一必采项。
+    try:
+        return _em_shareholder_research(code)
     except Exception as e:
         return f"Error retrieving insider/shareholder data for {code}: {str(e)}"
 
